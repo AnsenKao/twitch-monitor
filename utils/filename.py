@@ -40,3 +40,29 @@ def sanitize_filename(name: str, fallback: str = "", max_bytes: int = MAX_FILENA
     # Windows 不允許檔名結尾是點或空白（截斷也可能留下結尾空白）
     sanitized = sanitized.rstrip(". ")
     return sanitized or fallback
+
+
+# YouTube 標題上限 100 字，除了 < 和 > 以外的字元都能用
+# https://developers.google.com/youtube/v3/docs/videos#snippet.title
+MAX_YOUTUBE_TITLE = 100
+_YOUTUBE_FORBIDDEN = str.maketrans({"<": "＜", ">": "＞"})
+
+
+def _utf16_len(text):
+    # 文件沒說 emoji 算幾個字，用較嚴格的算法（一個 emoji 算 2）才不會超過
+    return len(text.encode("utf-16-le")) // 2
+
+
+def youtube_title(name: str, suffix: str = "") -> str:
+    """
+    把原始標題轉成 YouTube 接受的標題，盡量保留原樣。
+
+    :param suffix: 一定要留在結尾的文字（例如分段編號），標題太長時截前面
+    """
+    title = _CONTROL_PATTERN.sub(" ", name or "").translate(_YOUTUBE_FORBIDDEN)
+    title = _WHITESPACE_PATTERN.sub(" ", title).strip()
+    if _utf16_len(title + suffix) > MAX_YOUTUBE_TITLE:
+        while title and _utf16_len(f"{title}...{suffix}") > MAX_YOUTUBE_TITLE:
+            title = title[:-1]
+        title = f"{title.rstrip()}..."
+    return title + suffix

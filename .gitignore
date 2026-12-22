@@ -14,3 +14,8 @@ latest.json
 
 # 直播錄影的暫存目錄（錄影中的 .ts 可達數十 GB）
 downloader/videos/
+
+# 兩個頻道的 process 共用的上傳鎖
+downloader/.upload.lock
+# 更新登入資料時的暫存檔
+credentials.pkl.*.tmp

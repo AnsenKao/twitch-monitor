@@ -2,22 +2,24 @@ from detection import DetectionFlow
 from detection.monitor import StreamMonitor, get_twitch_metadata
 from downloader import DownloadFlow
 from downloader.recorder import StreamRecorder
-from uploader import UploadFlow
+from uploader import LoginRequiredError, UploadFlow
+from uploader.upload_lock import upload_lock
 from utils import (
     get_logger,
     clear_empty_data,
     send_discord,
     format_yt_links,
     sanitize_filename,
+    youtube_title,
     is_shutting_down,
 )
 from utils.video_processor import VideoProcessor
+from dataclasses import dataclass, field
 import asyncio
 import json
 import os
 import queue
-import requests
-from bs4 import BeautifulSoup
+import re
 import threading
 import time
 
@@ -71,14 +73,13 @@ def auto_detect_and_upload(playlist_id):
             
             # Upload
             logger.info(f"Uploading content for: {title}")
-            upload_success, yt_urls, uploaded_names = upload_existing_videos(playlist_id)
+            result = upload_existing_videos(playlist_id)
 
-            if upload_success:
+            if result.success:
                 # Double check if directory is empty after upload (upload_existing_videos should clean up)
                 if not os.listdir(videos_root):
                     logger.info(f"Successfully processed {title}. Updating trace.")
-                    yt_links = format_yt_links(yt_urls, uploaded_names)
-                    send_discord(f"✅ 下載並上傳完成：{title}\nTwitch：{url}\n{yt_links}")
+                    send_discord(f"✅ 下載並上傳完成：{title}\nTwitch：{url}\n{result.links()}")
                     detection_flow.update_latest(url)
                 else:
                     logger.warning(f"Upload reported success but files remain in {videos_root}. Not updating trace to be safe.")
@@ -112,10 +113,9 @@ def single_url_flow(url, playlist_id):
         logger.info(f"Running download flow for single URL, title: {stream_title}")
         if download_flow.run():
             # 下載完直接呼叫 upload_existing_videos
-            upload_success, yt_urls, uploaded_names = upload_existing_videos(playlist_id)
-            if upload_success:
-                yt_links = format_yt_links(yt_urls, uploaded_names)
-                send_discord(f"✅ 下載並上傳完成：{stream_title}\nTwitch：{url}\n{yt_links}")
+            result = upload_existing_videos(playlist_id)
+            if result.success:
+                send_discord(f"✅ 下載並上傳完成：{stream_title}\nTwitch：{url}\n{result.links()}")
             else:
                 send_discord(f"❌ 上傳失敗：{stream_title}\nTwitch：{url}")
         else:
@@ -126,93 +126,185 @@ def single_url_flow(url, playlist_id):
     clear_empty_data("logs")
 
 
-def upload_existing_videos(playlist_id):
-    try:
-        upload_flow = UploadFlow()
-    except Exception as e:
-        logger.error(f"Failed to initialize UploadFlow (authentication error): {e}")
-        return False, [], []
-    all_success = True
-    youtube_urls = []
-    uploaded_names = []
+_SETTLED_AFTER = 600  # 秒，影片這麼久沒變動才會自動補傳
+_REMIND_AFTER_FAILURES = 5  # 自動重試到這個次數還失敗，就再通知一次
 
-    # 獲取所有需要上傳的影片（包含切割片段）
-    videos_to_upload = []
-    
-    for item in os.listdir(videos_root):
+LOGIN_REQUIRED_MESSAGE = (
+    "🔑 YouTube 登入已失效，影片會先保留在本機。\n"
+    "請在 Mac 的 twitch-monitor 資料夾執行 `uv run python main.py --login` 重新登入，"
+    "之後會自動補上傳"
+)
+
+
+@dataclass
+class UploadResult:
+    urls: list = field(default_factory=list)
+    titles: list = field(default_factory=list)  # 與 urls 一一對應
+    failed: list = field(default_factory=list)
+    not_in_playlist: list = field(default_factory=list)
+    login_required: bool = False
+
+    @property
+    def success(self):
+        return bool(self.urls) and not self.failed and not self.login_required
+
+    def links(self):
+        text = format_yt_links(self.urls, self.titles)
+        if self.not_in_playlist:
+            text += "\n⚠️ 沒有加進播放清單，請手動加入：" + "、".join(self.not_in_playlist)
+        return text
+
+
+@dataclass
+class _Video:
+    path: str
+    name: str  # 不含副檔名的檔名
+    recording: str  # 屬於哪一次錄影（切段的影片會有多個檔案）
+    title: str
+
+
+# 已上傳但刪不掉的檔案。沒有記下來的話，每次重試都會再傳一支重複的
+_uploaded_but_not_removed = set()
+
+
+def _find_videos():
+    """列出 videos/ 裡可以上傳的影片（包含切割片段），片段照順序排。"""
+    videos = []
+    for item in sorted(os.listdir(videos_root)):
         item_path = os.path.join(videos_root, item)
-        
-        if os.path.isfile(item_path) and item.endswith('.mp4'):
-            # 這是一個普通的影片檔案
-            videos_to_upload.append({
-                'path': item_path,
-                'name': item.split(".mp4")[0],
-                'type': 'single'
-            })
-        elif os.path.isdir(item_path) and item.endswith('_segments'):
-            # 這是一個切割片段目錄
-            logger.info(f"Found segments directory: {item}")
-            segment_files = [f for f in os.listdir(item_path) if f.endswith('.mp4')]
-            segment_files.sort()  # 確保按順序上傳
-            
-            for segment_file in segment_files:
-                segment_path = os.path.join(item_path, segment_file)
-                videos_to_upload.append({
-                    'path': segment_path,
-                    'name': segment_file.split(".mp4")[0],
-                    'type': 'segment'
-                })
-    
-    # 上傳所有影片
-    if not videos_to_upload:
+        if os.path.isfile(item_path) and item.endswith(".mp4"):
+            recording = item[: -len(".mp4")]
+            videos.append(
+                _Video(item_path, recording, recording, _title_for(recording))
+            )
+        elif os.path.isdir(item_path) and item.endswith("_segments"):
+            recording = item[: -len("_segments")]
+            segments = sorted(f for f in os.listdir(item_path) if f.endswith(".mp4"))
+            for number, segment in enumerate(segments, 1):
+                videos.append(
+                    _Video(
+                        os.path.join(item_path, segment),
+                        segment[: -len(".mp4")],
+                        recording,
+                        _title_for(recording, f" (part {number})"),
+                    )
+                )
+    return [v for v in videos if v.path not in _uploaded_but_not_removed]
+
+
+def _title_for(recording, suffix=""):
+    """用錄影紀錄裡的原始直播標題當 YouTube 標題，沒有紀錄才用檔名。"""
+    marker = _read_recording_marker(recording) or {}
+    title = (marker.get("title") or "").strip()
+    if not title:
+        return youtube_title(recording, suffix)
+    # 同標題重開台時檔名會有 _2 這種序號，標題也要分得出來
+    sequence = re.fullmatch(
+        re.escape(sanitize_filename(title)) + r"_(\d+)", recording
+    )
+    if sequence:
+        suffix = f" ({sequence.group(1)}){suffix}"
+    return youtube_title(title, suffix)
+
+
+def _upload_videos(playlist_id, videos, interactive=False):
+    """逐一上傳，成功的刪除本機檔案。呼叫前要先拿到 upload_lock。"""
+    result = UploadResult()
+    if not videos:
         logger.info("No videos found to upload.")
-    
-    for video_info in videos_to_upload:
-        logger.info(f"Uploading video: {video_info['name']} (type: {video_info['type']})")
-        yt_url = upload_flow.upload(
-            video_info['path'],
-            video_info['name'],
-            "",
-            playlist_id,
-        )
+        return result
+    try:
+        upload_flow = UploadFlow(interactive)
+        for video in videos:
+            _upload_one(upload_flow, video, playlist_id, result)
+    except LoginRequiredError as e:
+        logger.error(f"YouTube login required: {e}")
+        result.login_required = True
+    except Exception as e:
+        logger.error(f"Upload aborted: {e}")
+        result.failed.append(str(e))
 
-        if yt_url:
-            youtube_urls.append(yt_url)
-            uploaded_names.append(video_info['name'])
-            os.remove(video_info['path'])  # 只有上傳成功才刪除
-            logger.info(f"Successfully uploaded and removed: {video_info['path']}")
-        else:
-            logger.warning(f"Upload failed for {video_info['name']}, file kept at: {video_info['path']}")
-            all_success = False
-    
-    # 清理空的 segments 目錄
-    for item in os.listdir(videos_root):
-        item_path = os.path.join(videos_root, item)
-        if os.path.isdir(item_path) and item.endswith('_segments'):
-            try:
-                if not os.listdir(item_path):  # 如果目錄是空的
-                    os.rmdir(item_path)
-                    logger.info(f"Removed empty segments directory: {item_path}")
-            except Exception as e:
-                logger.error(f"Error removing segments directory {item_path}: {e}")
-                
+    for recording in sorted({v.recording for v in videos}):
+        _finish_recording(recording)
+    return result
+
+
+def _upload_one(upload_flow, video, playlist_id, result):
+    logger.info(f"Uploading video: {video.name} (title: {video.title})")
+    video_id = upload_flow.upload(
+        video.path, video.title, "", fallback_title=youtube_title(video.name)
+    )
+    if not video_id:
+        logger.warning(f"Upload failed for {video.name}, file kept at: {video.path}")
+        result.failed.append(video.title)
+        return
+
+    result.urls.append(f"https://www.youtube.com/watch?v={video_id}")
+    result.titles.append(video.title)
+    # 上傳成功就先刪檔，再處理播放清單。播放清單失敗時才不會留著檔案、下次又傳一支
+    try:
+        os.remove(video.path)
+        logger.info(f"Successfully uploaded and removed: {video.path}")
+    except OSError as e:
+        logger.error(f"Uploaded but failed to remove {video.path}: {e}")
+        _uploaded_but_not_removed.add(video.path)
+        send_discord(f"⚠️ 已上傳但刪不掉本機檔案，請手動刪除：{video.path}")
+
+    if playlist_id and not upload_flow.add_to_playlist(video_id, playlist_id):
+        result.not_in_playlist.append(video.title)
+
+
+def _finish_recording(recording):
+    """這次錄影的檔案都上傳完了，就清掉空的切段目錄和錄影紀錄。"""
+    segments_dir = os.path.join(videos_root, f"{recording}_segments")
+    if os.path.isdir(segments_dir) and not os.listdir(segments_dir):
+        try:
+            os.rmdir(segments_dir)
+            logger.info(f"Removed empty segments directory: {segments_dir}")
+        except OSError as e:
+            logger.error(f"Error removing segments directory {segments_dir}: {e}")
+    if not _has_files(recording):
+        _remove_recording_marker(recording)
+
+
+def _has_files(recording):
+    return any(
+        os.path.exists(os.path.join(videos_root, f"{recording}{ext}"))
+        for ext in (".ts", ".mp4", "_segments")
+    )
+
+
+def upload_existing_videos(playlist_id):
+    """上傳 videos/ 裡所有影片。給手動執行用，登入失效時會開瀏覽器。"""
+    with upload_lock() as retry_state:
+        result = _upload_videos(playlist_id, _find_videos(), interactive=True)
+        if result.success:
+            retry_state.clear()
     clear_empty_data("logs")
-    success = all_success and (len(videos_to_upload) > 0 or not os.listdir(videos_root))
-    return success, youtube_urls, uploaded_names
+    return result
 
 
 def upload_existing_flow(playlist_id):
     """videos 目錄已有檔案時的獨立入口（例如上次上傳失敗留下的檔案）。"""
-    upload_success, yt_urls, names = upload_existing_videos(playlist_id)
-    if upload_success:
-        if len(names) == 1:
-            headline = f"✅ 既有影片上傳完成：{names[0]}"
+    result = upload_existing_videos(playlist_id)
+    if result.success:
+        if len(result.titles) == 1:
+            headline = f"✅ 既有影片上傳完成：{result.titles[0]}"
         else:
-            headline = f"✅ 既有影片上傳完成（{len(names)} 部）"
-        send_discord(f"{headline}\n{format_yt_links(yt_urls, names)}")
+            headline = f"✅ 既有影片上傳完成（{len(result.titles)} 部）"
+        send_discord(f"{headline}\n{result.links()}")
     else:
         send_discord("❌ 既有影片上傳失敗，檔案保留於 videos 目錄")
-    return upload_success, yt_urls
+
+
+def youtube_login_flow():
+    """重新登入 YouTube。背景的 monitor 會自己讀到新的登入資料並補上傳。"""
+    try:
+        UploadFlow(interactive=True, force_login=True)
+    except LoginRequiredError as e:
+        logger.error(f"YouTube login failed: {e}")
+        return
+    logger.info("YouTube login saved.")
 
 
 def _resolve_output_name(base_name, fallback_name):
@@ -237,12 +329,23 @@ def _marker_path(base_name):
     return os.path.join(videos_root, f"{base_name}.recording.json")
 
 
+def _read_recording_marker(base_name):
+    try:
+        with open(_marker_path(base_name), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        logger.error(f"Failed to read recording marker for {base_name}: {e}")
+        return None
+
+
 def _write_recording_marker(base_name, channel_name, stream_title):
-    """錄影開始時留下紀錄，流程正常走完才刪。
+    """錄影開始時留下紀錄，影片上傳完才刪。
 
     服務在錄影中被重啟時錄影一定不完整，launchd 也只給 60 秒不夠轉檔上傳，
     所以不自動補救，改由下次啟動時提醒去 VOD 重抓。檔名經過合法化會跟
-    直播標題不同，這裡保留原始標題方便在 VOD 列表裡找。
+    直播標題不同，這裡保留原始標題，上傳時當作 YouTube 標題。
     """
     marker = {
         "channel": channel_name,
@@ -256,14 +359,11 @@ def _write_recording_marker(base_name, channel_name, stream_title):
 def _mark_recording_finished(base_name):
     """錄影已完整結束、交給背景轉檔上傳時標記。
 
-    之後若在轉檔上傳途中被重啟，影片本身是完整的，下次啟動的提醒要改成
-    「手動處理殘留檔案」而不是「去 VOD 重抓」。
+    之後若在轉檔上傳途中被重啟，影片本身是完整的，下次啟動會接著處理，
+    而不是提醒「去 VOD 重抓」。
     """
-    try:
-        with open(_marker_path(base_name), encoding="utf-8") as f:
-            marker = json.load(f)
-    except (OSError, ValueError) as e:
-        logger.error(f"Failed to read recording marker for {base_name}: {e}")
+    marker = _read_recording_marker(base_name)
+    if marker is None:
         return
     marker["recorded_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     _save_recording_marker(base_name, marker)
@@ -289,13 +389,16 @@ def _remove_recording_marker(base_name):
     return True
 
 
-def _warn_interrupted_recordings(channel_name):
-    """啟動時檢查上次是否在錄影中被中斷，有的話發警告。
+def _handle_interrupted_recordings(channel_name):
+    """啟動時檢查上次被中斷的工作，回傳需要接著轉檔上傳的錄影。
 
-    兩個頻道共用 videos/，所以只處理自己頻道的紀錄。每筆只警告一次。
+    錄影中被中斷的只發警告，每筆一次。已經錄完、還沒轉檔的回傳給呼叫端；
+    已經轉成 .mp4 的由 _retry_leftover_uploads 補傳。
+    兩個頻道共用 videos/，所以只處理自己頻道的紀錄。
     """
+    unprocessed = []
     if not os.path.isdir(videos_root):
-        return
+        return unprocessed
     for name in sorted(os.listdir(videos_root)):
         if not name.endswith(".recording.json"):
             continue
@@ -309,27 +412,22 @@ def _warn_interrupted_recordings(channel_name):
         if marker.get("channel") != channel_name:
             continue
 
+        base_name = name[: -len(".recording.json")]
+        title = marker.get("title") or "(無標題)"
+
+        if marker.get("recorded_at"):
+            # 錄影有錄完，是背景的轉檔／上傳還沒做完：檔案完整，不必去 VOD 重抓
+            if os.path.exists(os.path.join(videos_root, f"{base_name}.ts")):
+                logger.info(f"Resuming unfinished post-processing: {base_name}")
+                unprocessed.append(base_name)
+            elif not _has_files(base_name):
+                _remove_recording_marker(base_name)
+            continue
+
         # 先刪紀錄檔再警告。刪除失敗不能讓 process 結束，否則 launchd 會一直
         # 重啟、每次都發同一則警告，monitor 也永遠起不來。
-        if not _remove_recording_marker(name[: -len(".recording.json")]):
+        if not _remove_recording_marker(base_name):
             logger.error(f"{name} could not be removed; this warning will repeat on next start.")
-
-        title = marker.get("title") or "(無標題)"
-        if marker.get("recorded_at"):
-            # 錄影有錄完，是背景的轉檔／上傳被中斷：檔案完整，不必去 VOD 重抓。
-            # .mp4 會在下次上傳時一起傳，.ts 則需要手動轉檔。
-            logger.warning(
-                f"Previous post-processing was interrupted: {title} "
-                f"(recorded {marker.get('recorded_at')}, file {marker.get('file')})"
-            )
-            send_discord(
-                f"⚠️ {channel_name} 上次錄影已完成，但轉檔或上傳被中斷\n"
-                f"標題：{title}\n"
-                f"錄影結束：{marker.get('recorded_at')}\n"
-                f"殘留檔案：{videos_root}{marker.get('file')}.*\n"
-                f".mp4 會在下次上傳時一起上傳；若只剩 .ts 請手動轉檔"
-            )
-            continue
 
         logger.warning(
             f"Previous recording was interrupted: {title} "
@@ -342,6 +440,7 @@ def _warn_interrupted_recordings(channel_name):
             f"VOD 列表：https://www.twitch.tv/{channel_name}/videos?filter=archives\n"
             f"殘留檔案：{videos_root}{marker.get('file')}.*"
         )
+    return unprocessed
 
 
 def _retry_stream_title(monitor, channel_url, attempts=3, delay=3):
@@ -368,44 +467,121 @@ def _retry_stream_title(monitor, channel_url, attempts=3, delay=3):
 
 
 def _post_process_recording(
-    recorder, video_processor, channel_name, playlist_id,
-    base_name, stream_title, ts_path, output_path,
+    recorder, video_processor, channel_name, playlist_id, base_name
 ):
     """錄完的 .ts 轉成 mp4、必要時切段、上傳並通知。在背景執行緒裡跑。"""
-    logger.info(f"Post-processing {base_name}: remuxing to MP4...")
-    if recorder.remux_video(ts_path, output_path):
+    ts_path = os.path.join(videos_root, f"{base_name}.ts")
+    output_path = os.path.join(videos_root, f"{base_name}.mp4")
+    title = (_read_recording_marker(base_name) or {}).get("title") or base_name
+    notify_login = False
+
+    # 從轉檔就要拿鎖：.mp4 一出現，另一個頻道的 process 就可能把它撿去上傳
+    with upload_lock() as retry_state:
+        logger.info(f"Post-processing {base_name}: remuxing to MP4...")
+        if not recorder.remux_video(ts_path, output_path):
+            logger.error("Remuxing failed. Keeping TS file.")
+            send_discord(f"❌ {channel_name} 錄製後轉檔失敗：{title}\n檔案保留於 {ts_path}")
+            _remove_recording_marker(base_name)
+            return
         os.remove(ts_path)
         logger.info("Remuxing successful and TS file removed.")
         # 超過 10 小時要先切段，否則單檔會超過 YouTube 的 12 小時上限而上傳失敗
         video_processor.check_and_split_if_long(output_path, base_name, videos_root)
-        logger.info("Starting upload...")
-        upload_success, yt_urls, _ = upload_existing_videos(playlist_id)
-        if upload_success:
-            yt_links = format_yt_links(yt_urls)
-            send_discord(f"✅ {channel_name} 直播錄製並上傳完成：{stream_title or base_name}\n{yt_links}")
-        else:
-            send_discord(f"❌ {channel_name} 直播錄製完成但上傳失敗：{stream_title or base_name}")
-    else:
-        logger.error("Remuxing failed. Keeping TS file.")
-        send_discord(f"❌ {channel_name} 錄製後轉檔失敗")
 
-    # 已經走到有通知的結局（成功或失敗），不需要下次啟動再警告
-    _remove_recording_marker(base_name)
+        logger.info("Starting upload...")
+        result = _upload_videos(
+            playlist_id, [v for v in _find_videos() if v.recording == base_name]
+        )
+        if result.success:
+            retry_state.login_notified = False
+        else:
+            notify_login = _record_failure(retry_state, result)
+
+    if result.success:
+        send_discord(f"✅ {channel_name} 直播錄製並上傳完成：{title}\n{result.links()}")
+    else:
+        send_discord(f"❌ {channel_name} 直播錄製完成但上傳失敗，之後會自動重試：{title}")
+    if notify_login:
+        send_discord(LOGIN_REQUIRED_MESSAGE)
+
+
+def _record_failure(retry_state, result):
+    """記下這次失敗、安排下次重試，回傳是否要通知重新登入。"""
+    if result.login_required:
+        return retry_state.record_login_required()
+    retry_state.record_failure()
+    return False
+
+
+def _retry_leftover_uploads(video_processor, playlist_id):
+    """補傳上次沒傳成功、還留在 videos/ 的影片。背景執行緒閒著時會定期呼叫。"""
+    if not os.path.isdir(videos_root) or not _find_settled_videos():
+        return
+    with upload_lock(blocking=False) as retry_state:
+        if retry_state is None or not retry_state.due():
+            return
+        # 切到一半被中斷的長影片會留下完整的 .mp4，要重切
+        for video in _find_settled_videos():
+            if video.name == video.recording:
+                video_processor.check_and_split_if_long(
+                    video.path, video.recording, videos_root
+                )
+        # 重新列一次：等鎖的時候另一個 process 可能已經傳完，切段後路徑也會變
+        videos = _find_settled_videos()
+        if not videos:
+            return
+
+        logger.info(f"Retrying {len(videos)} leftover video(s)")
+        result = _upload_videos(playlist_id, videos)
+        notify_login = False
+        if result.success:
+            retry_state.clear()
+        else:
+            notify_login = _record_failure(retry_state, result)
+        keeps_failing = (
+            bool(result.failed) and retry_state.failures == _REMIND_AFTER_FAILURES
+        )
+
+    if result.urls:
+        send_discord(f"✅ 補上傳完成：{'、'.join(result.titles)}\n{result.links()}")
+    if notify_login:
+        send_discord(LOGIN_REQUIRED_MESSAGE)
+    if keeps_failing:
+        send_discord(
+            f"⚠️ 重試多次仍上傳失敗：{'、'.join(result.failed)}\n"
+            f"檔案保留於 {videos_root}，之後每 6 小時再試一次"
+        )
+
+
+def _find_settled_videos():
+    """只列一段時間沒變動的影片，避免把正在複製進 videos/ 的檔案傳出去。"""
+    now = time.time()
+    videos = []
+    for video in _find_videos():
+        try:
+            if now - os.path.getmtime(video.path) >= _SETTLED_AFTER:
+                videos.append(video)
+        except FileNotFoundError:
+            pass  # 另一個 process 剛傳完刪掉
+    return videos
 
 
 class _PostProcessWorker:
     """用單一背景執行緒依序處理錄完的影片。
 
-    只開一條執行緒是刻意的：upload_existing_videos 會上傳整個 videos/，
+    只開一條執行緒是刻意的：補傳會處理整個 videos/，
     兩份轉檔上傳同時跑會互相搶檔案。新的錄影只會寫 .ts，不會被上傳撿走。
+    沒有工作時會定期呼叫 idle_task，用來補傳之前失敗的影片。
 
     執行緒是 daemon：launchd 停服務時只給 60 秒，長時間的上傳不可能等完，
-    被中斷的工作由 recording marker 在下次啟動時提醒。
+    被中斷的工作會在下次啟動時依 recording marker 接著做。
     """
 
     _SHUTDOWN_WAIT = 20  # 秒，讓剛好快結束的工作有機會收尾
+    _IDLE_INTERVAL = 60  # 秒
 
-    def __init__(self):
+    def __init__(self, idle_task=None):
+        self._idle_task = idle_task
         self._jobs = queue.Queue()
         self._thread = threading.Thread(
             target=self._run, name="post-process", daemon=True
@@ -431,12 +607,16 @@ class _PostProcessWorker:
             time.sleep(1)
         if self.pending():
             logger.warning(
-                "Exiting with unfinished post-processing; it will be reported on next start."
+                "Exiting with unfinished post-processing; it will resume on next start."
             )
 
     def _run(self):
         while True:
-            func, args = self._jobs.get()
+            try:
+                func, args = self._jobs.get(timeout=self._IDLE_INTERVAL)
+            except queue.Empty:
+                self._run_idle_task()
+                continue
             try:
                 func(*args)
             except Exception as e:
@@ -447,16 +627,30 @@ class _PostProcessWorker:
             finally:
                 self._jobs.task_done()
 
+    def _run_idle_task(self):
+        if self._idle_task is None:
+            return
+        try:
+            self._idle_task()
+        except Exception as e:
+            logger.error(f"Idle task failed: {e}")
+
 
 def live_monitor_flow(channel_name, playlist_id, check_interval=30):
     monitor = StreamMonitor()
     recorder = StreamRecorder()
     video_processor = VideoProcessor()
-    post_processor = _PostProcessWorker()
+    post_processor = _PostProcessWorker(
+        idle_task=lambda: _retry_leftover_uploads(video_processor, playlist_id)
+    )
     channel_url = f"https://www.twitch.tv/{channel_name}"
 
     logger.info(f"Starting live monitor for channel: {channel_name}")
-    _warn_interrupted_recordings(channel_name)
+    for base_name in _handle_interrupted_recordings(channel_name):
+        post_processor.submit(
+            _post_process_recording,
+            recorder, video_processor, channel_name, playlist_id, base_name,
+        )
     
     while True:
         try:
@@ -486,8 +680,7 @@ def live_monitor_flow(channel_name, playlist_id, check_interval=30):
                         f"⚠️ 取不到直播標題，改用 `{base_name}` 當檔名與 YouTube 標題，上傳後請手動改名"
                     )
                 ts_path = os.path.join(videos_root, f"{base_name}.ts")
-                output_path = os.path.join(videos_root, f"{base_name}.mp4")
-                
+
                 _write_recording_marker(base_name, channel_name, stream_title)
 
                 # Start recording to .ts (resilient to interruption)
@@ -501,14 +694,19 @@ def live_monitor_flow(channel_name, playlist_id, check_interval=30):
                     )
                     break
 
-                if success and os.path.exists(ts_path):
+                if os.path.exists(ts_path) and os.path.getsize(ts_path) > 0:
+                    if not success:
+                        # 錄到一半出錯（例如斷網），前面錄好的還是要上傳
+                        send_discord(
+                            f"⚠️ {channel_name} 錄影中途出錯，已錄到的部分會照常上傳，"
+                            f"缺少的片段請查 VOD：{stream_title or base_name}"
+                        )
                     # 轉檔、切割、上傳交給背景，主迴圈馬上回去偵測，
                     # 主播斷線後重開台才不會在上傳期間漏錄
                     _mark_recording_finished(base_name)
                     post_processor.submit(
                         _post_process_recording,
-                        recorder, video_processor, channel_name, playlist_id,
-                        base_name, stream_title, ts_path, output_path,
+                        recorder, video_processor, channel_name, playlist_id, base_name,
                     )
                     logger.info(
                         f"Recording finished, queued for post-processing "

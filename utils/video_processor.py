@@ -190,16 +190,26 @@ class VideoProcessor:
                 f"Video {video_name} is longer than {threshold_hours} hours, starting to split..."
             )
             split_output_dir = os.path.join(output_root, f"{video_name}_segments")
+            # 先切到暫存目錄，全部切完才改名。切到一半被中斷時，才不會讓
+            # 不完整的片段被當成成品上傳。
+            temp_dir = f"{split_output_dir}.part"
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
             segments = self.split_video_by_time(
                 input_path=video_path,
-                output_dir=split_output_dir,
+                output_dir=temp_dir,
                 segment_duration_hours=segment_duration_hours,
             )
 
             if not segments:
                 logger.error(f"Failed to split video: {video_name}")
+                shutil.rmtree(temp_dir, ignore_errors=True)
                 return False
+
+            os.replace(temp_dir, split_output_dir)
+            segments = [
+                os.path.join(split_output_dir, os.path.basename(s)) for s in segments
+            ]
 
             logger.info(f"Successfully split {video_name} into {len(segments)} segments:")
             for i, segment in enumerate(segments, 1):
