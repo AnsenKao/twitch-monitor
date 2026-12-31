@@ -13,6 +13,7 @@ from utils import (
     youtube_title,
     is_shutting_down,
 )
+from utils.keep_audio import KeptAudio
 from utils.video_processor import VideoProcessor
 from dataclasses import dataclass, field
 import asyncio
@@ -231,9 +232,15 @@ def _upload_videos(playlist_id, videos, interactive=False):
 
 def _upload_one(upload_flow, video, playlist_id, result):
     logger.info(f"Uploading video: {video.name} (title: {video.title})")
-    video_id = upload_flow.upload(
-        video.path, video.title, "", fallback_title=youtube_title(video.name)
-    )
+    audio = KeptAudio(video.path)
+    try:
+        video_id = upload_flow.upload(
+            video.path, video.title, "", fallback_title=youtube_title(video.name)
+        )
+        if video_id:
+            audio.save(video_id)
+    finally:
+        audio.discard()  # 沒傳成功就丟掉，下次重試會再抽一次
     if not video_id:
         logger.warning(f"Upload failed for {video.name}, file kept at: {video.path}")
         result.failed.append(video.title)
